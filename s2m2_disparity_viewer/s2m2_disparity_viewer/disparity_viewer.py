@@ -41,10 +41,14 @@ class DisparityViewer(Node):
         self.declare_parameter('model_type', 'S')
         self.declare_parameter('num_refine', 3)
         self.declare_parameter('use_cuda', True)
+        self.declare_parameter('debug_view', False)
+        self.declare_parameter('debug_save_dir', '/tmp/disparity_viewer')
 
         model_type = self.get_parameter('model_type').value
         num_refine = self.get_parameter('num_refine').value
         use_cuda = self.get_parameter('use_cuda').value
+        self.debug_view = self.get_parameter('debug_view').value
+        self.debug_save_dir = self.get_parameter('debug_save_dir').value
 
         # Device
         self.device = torch.device(
@@ -102,6 +106,7 @@ class DisparityViewer(Node):
         self.image_lock = threading.Lock()
         self.processing = False
         self.needs_processing = False
+        self.logged_input_info = False
 
         # Publishers / Subscribers
         self.disparity_publisher = self.create_publisher(
@@ -152,6 +157,48 @@ class DisparityViewer(Node):
             'DisparityViewer initialized'
         )
 
+    def image_msg_to_bgr(self, msg):
+        image = self.bridge.imgmsg_to_cv2(
+            msg,
+            desired_encoding='passthrough'
+        )
+
+        encoding = msg.encoding.lower()
+
+        if image is None:
+            return None
+
+        if image.ndim == 2:
+            return cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+
+        if encoding == 'bgra8':
+            return cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+
+        if encoding == 'rgba8':
+            return cv2.cvtColor(image, cv2.COLOR_RGBA2BGR)
+
+        if encoding == 'rgb8':
+            return cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+
+        if encoding == 'bgr8':
+            return image
+
+        if image.shape[2] == 4:
+            self.get_logger().warn(
+                f'Unknown 4-channel encoding "{msg.encoding}", treating as BGRA'
+            )
+            return cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
+
+        if image.shape[2] == 3:
+            self.get_logger().warn(
+                f'Unknown 3-channel encoding "{msg.encoding}", treating as BGR'
+            )
+            return image
+
+        raise ValueError(
+            f'Unsupported image shape/encoding: shape={image.shape}, encoding={msg.encoding}'
+        )
+
     def synchronized_callback(self, left_msg, right_msg):
 
         try:
@@ -160,17 +207,8 @@ class DisparityViewer(Node):
             #     f'Left encoding: {left_msg.encoding}'
             # )
 
-            # IMPORTANT:
-            # use passthrough for ZED bgra8
-            left_cv = self.bridge.imgmsg_to_cv2(
-                left_msg,
-                desired_encoding='passthrough'
-            )
-
-            right_cv = self.bridge.imgmsg_to_cv2(
-                right_msg,
-                desired_encoding='passthrough'
-            )
+            left_cv = self.image_msg_to_bgr(left_msg)
+            right_cv = self.image_msg_to_bgr(right_msg)
 
             # self.get_logger().info(
             #     f"type(left_cv) = {type(left_cv)}"
@@ -193,20 +231,14 @@ class DisparityViewer(Node):
                 )
                 return
 
-            # BGRA -> BGR
-            if len(left_cv.shape) == 3:
-
-                if left_cv.shape[2] == 4:
-                    left_cv = cv2.cvtColor(
-                        left_cv,
-                        cv2.COLOR_BGRA2BGR
-                    )
-
-                if right_cv.shape[2] == 4:
-                    right_cv = cv2.cvtColor(
-                        right_cv,
-                        cv2.COLOR_BGRA2BGR
-                    )
+            if not self.logged_input_info:
+                # self.get_logger().info(
+                #     f'Input encodings: left={left_msg.encoding}, right={right_msg.encoding}; '
+                #     f'shapes: left={left_cv.shape}, right={right_cv.shape}; '
+                #     f'ranges: left={int(left_cv.min())}-{int(left_cv.max())}, '
+                #     f'right={int(right_cv.min())}-{int(right_cv.max())}'
+                # )
+                self.logged_input_info = True
 
             with self.image_lock:
 
@@ -237,6 +269,7 @@ class DisparityViewer(Node):
             self.get_logger().info('start_thinning flag received: cancel pending inference')
             with self.image_lock:
                 self.pending_inference = False
+                self.needs_processing = False
 
     def processing_loop(self):
 
@@ -275,13 +308,19 @@ class DisparityViewer(Node):
                     cv2.COLOR_BGR2RGB
                 )
 
+                # left_right_diff = cv2.absdiff(left, right)
+                # self.get_logger().info(
+                #     f'Input stats: left min/max/mean={int(left.min())}/{int(left.max())}/{left.mean():.1f}, '
+                #     f'right min/max/mean={int(right.min())}/{int(right.max())}/{right.mean():.1f}, '
+                #     f'left-right absdiff mean={left_right_diff.mean():.1f}'
+                # )
+
                 # Torch tensor
                 left_torch = (
                     torch.from_numpy(left_rgb)
                     .permute(2, 0, 1)
                     .unsqueeze(0)
                     .float()
-                    / 255.0
                 ).to(self.device)
 
                 right_torch = (
@@ -289,12 +328,11 @@ class DisparityViewer(Node):
                     .permute(2, 0, 1)
                     .unsqueeze(0)
                     .float()
-                    / 255.0
                 ).to(self.device)
 
-                self.get_logger().info(
-                    'Running stereo matching...'
-                )
+                # self.get_logger().info(
+                #     'Running stereo matching...'
+                # )
 
                 # Inference
                 with torch.no_grad():
@@ -307,22 +345,49 @@ class DisparityViewer(Node):
                             self.device
                         )
                     )
-                self.get_logger().info(
-                    f"pred_disp dtype: {pred_disp.dtype}"
-                )
+                # self.get_logger().info(
+                #     f"pred_disp dtype: {pred_disp.dtype}"
+                # )
 
-                self.get_logger().info(
-                    f"pred_disp shape: {pred_disp.shape}"
-                )
+                # self.get_logger().info(
+                #     f"pred_disp shape: {pred_disp.shape}"
+                # )
 
-                self.get_logger().info(
-                    f"type(pred_disp): {type(pred_disp)}"
-                )
+                # self.get_logger().info(
+                #     f"type(pred_disp): {type(pred_disp)}"
+                # )
 
                 # numpy
                 pred_disp_np = pred_disp.squeeze().cpu().numpy()
                 pred_occ_np = pred_occ.squeeze().cpu().numpy()
                 pred_conf_np = pred_conf.squeeze().cpu().numpy()
+
+                # disp_finite = pred_disp_np[np.isfinite(pred_disp_np)]
+                # conf_finite = pred_conf_np[np.isfinite(pred_conf_np)]
+                # occ_finite = pred_occ_np[np.isfinite(pred_occ_np)]
+                # if disp_finite.size > 0:
+                #     conf_stats = 'nan/nan/nan'
+                #     occ_stats = 'nan/nan/nan'
+                #     if conf_finite.size > 0:
+                #         conf_stats = (
+                #             f'{conf_finite.min():.3f}/'
+                #             f'{conf_finite.max():.3f}/'
+                #             f'{conf_finite.mean():.3f}'
+                #         )
+                #     if occ_finite.size > 0:
+                #         occ_stats = (
+                #             f'{occ_finite.min():.3f}/'
+                #             f'{occ_finite.max():.3f}/'
+                #             f'{occ_finite.mean():.3f}'
+                #         )
+                #     self.get_logger().info(
+                #         f'Raw output stats: '
+                #         f'disp min/max/mean={disp_finite.min():.3f}/{disp_finite.max():.3f}/{disp_finite.mean():.3f}, '
+                #         f'conf min/max/mean={conf_stats}, '
+                #         f'occ min/max/mean={occ_stats}'
+                #     )
+                # else:
+                #     self.get_logger().warn('Raw disparity has no finite values')
 
                 # Publish disparity image
                 try:
@@ -338,35 +403,45 @@ class DisparityViewer(Node):
                         f'Failed to publish disparity image: {publish_error}'
                     )
 
-                # Visualization - build a reliable color disparity map from raw disparity values
-                disp_gray = np.nan_to_num(pred_disp_np, nan=0.0, posinf=0.0, neginf=0.0).astype(np.float32)
+                # Visualization - ignore invalid/non-positive disparity when choosing display scale.
+                disp_gray = np.nan_to_num(
+                    pred_disp_np,
+                    nan=0.0,
+                    posinf=0.0,
+                    neginf=0.0
+                ).astype(np.float32)
+                valid_disp = disp_gray[np.isfinite(disp_gray) & (disp_gray > 0.0)]
                 disp_min = float(np.min(disp_gray)) if disp_gray.size > 0 else 0.0
                 disp_max = float(np.max(disp_gray)) if disp_gray.size > 0 else 0.0
-                disp_range = disp_max - disp_min
-                self.get_logger().info(f'pred_disp range: {disp_min:.2f} to {disp_max:.2f} shape: {disp_gray.shape}')
+                # self.get_logger().info(
+                #     f'pred_disp range: {disp_min:.2f} to {disp_max:.2f} '
+                #     f'valid_positive: {valid_disp.size}/{disp_gray.size} shape: {disp_gray.shape}'
+                # )
 
-                if disp_gray.size == 0:
-                    disp_u8 = np.zeros_like(disp_gray, dtype=np.uint8)
-                elif disp_range > 1e-3:
-                    disp_u8 = cv2.normalize(
-                        disp_gray,
-                        None,
-                        alpha=0,
-                        beta=255,
-                        norm_type=cv2.NORM_MINMAX,
-                        dtype=cv2.CV_8U
-                    )
-                else:
-                    if disp_max > 0.0:
-                        disp_u8 = np.full_like(disp_gray, 128, dtype=np.uint8)
+                if valid_disp.size > 0:
+                    lo = float(np.percentile(valid_disp, 2))
+                    hi = float(np.percentile(valid_disp, 98))
+                    if hi <= lo:
+                        hi = float(valid_disp.max())
+                        lo = float(valid_disp.min())
+
+                    if hi > lo:
+                        disp_u8 = np.clip(
+                            (disp_gray - lo) * 255.0 / (hi - lo),
+                            0,
+                            255
+                        ).astype(np.uint8)
                     else:
                         disp_u8 = np.zeros_like(disp_gray, dtype=np.uint8)
+                        disp_u8[disp_gray > 0.0] = 128
+                else:
+                    disp_u8 = np.zeros_like(disp_gray, dtype=np.uint8)
 
-                if disp_u8.max() == 0 and disp_max > 0.0:
-                    # fallback to a simple scale when normalization failed due to tiny range
-                    disp_u8 = np.clip((disp_gray / max(disp_max, 1e-3)) * 255.0, 0, 255).astype(np.uint8)
+                # self.get_logger().info(
+                #     f'Display scale: disp_u8 min/max/mean='
+                #     f'{int(disp_u8.min())}/{int(disp_u8.max())}/{disp_u8.mean():.1f}'
+                # )
 
-                disp_u8 = cv2.equalizeHist(disp_u8)
                 disp_color = cv2.applyColorMap(disp_u8, cv2.COLORMAP_JET)
 
                 # Also overlay the disparity color map on the left image for easier visual evaluation
@@ -382,35 +457,40 @@ class DisparityViewer(Node):
 
                 # self.get_logger().info(f'left min={int(left.min())} max={int(left.max())} right min={int(right.min())} max={int(right.max())} disp_u8 max={int(disp_u8.max())}')
 
-                cv2.namedWindow('Disparity Map', cv2.WINDOW_NORMAL)
+                # cv2.namedWindow('Disparity Map', cv2.WINDOW_NORMAL)
                 # cv2.namedWindow('Disparity Overlay', cv2.WINDOW_NORMAL)
                 # cv2.namedWindow('Stereo Pair', cv2.WINDOW_NORMAL)
                 # cv2.namedWindow('Disparity Gray', cv2.WINDOW_NORMAL)
-                cv2.imshow('Disparity Map', disp_color)
-                # cv2.imshow('Disparity Gray', disp_u8)
-                # cv2.imshow('Disparity Overlay', overlay)
-                # cv2.imshow('Stereo Pair', stereo_vis)
+                # cv2.imshow('Disparity Map', disp_color)
+                # if self.debug_view:
+                #     cv2.imshow('Disparity Gray', disp_u8)
+                #     cv2.imshow('Disparity Overlay', overlay)
+                #     cv2.imshow('Stereo Pair', stereo_vis)
 
 
                 # Save debug images for offline inspection
                 # try:
-                #     save_dir = '/tmp/disparity_viewer'
-                #     os.makedirs(save_dir, exist_ok=True)
+                #     os.makedirs(self.debug_save_dir, exist_ok=True)
                 #     timestamp = int(time.time() * 1000)
-                #     cv2.imwrite(os.path.join(save_dir, f'{timestamp}_left.png'), left)
-                #     cv2.imwrite(os.path.join(save_dir, f'{timestamp}_right.png'), right)
-                #     cv2.imwrite(os.path.join(save_dir, f'{timestamp}_disp_u8.png'), disp_u8)
-                #     cv2.imwrite(os.path.join(save_dir, f'{timestamp}_disp_color.png'), disp_color)
-                #     cv2.imwrite(os.path.join(save_dir, f'{timestamp}_overlay.png'), overlay)
-                #     self.get_logger().info(f'Debug images saved to {save_dir}')
+                #     for prefix in (str(timestamp), 'latest'):
+                #         cv2.imwrite(os.path.join(self.debug_save_dir, f'{prefix}_left.png'), left)
+                #         cv2.imwrite(os.path.join(self.debug_save_dir, f'{prefix}_right.png'), right)
+                #         cv2.imwrite(os.path.join(self.debug_save_dir, f'{prefix}_stereo.png'), stereo_vis)
+                #         cv2.imwrite(os.path.join(self.debug_save_dir, f'{prefix}_disp_u8.png'), disp_u8)
+                #         cv2.imwrite(os.path.join(self.debug_save_dir, f'{prefix}_disp_color.png'), disp_color)
+                #         cv2.imwrite(os.path.join(self.debug_save_dir, f'{prefix}_overlay.png'), overlay)
+                #     np.save(os.path.join(self.debug_save_dir, 'latest_disp.npy'), pred_disp_np.astype(np.float32))
+                #     np.save(os.path.join(self.debug_save_dir, 'latest_conf.npy'), pred_conf_np.astype(np.float32))
+                #     np.save(os.path.join(self.debug_save_dir, 'latest_occ.npy'), pred_occ_np.astype(np.float32))
+                #     self.get_logger().info(f'Debug images saved to {self.debug_save_dir}')
                 # except Exception as save_error:
                 #     self.get_logger().warn(f'Failed to save debug images: {save_error}')
 
-                key = cv2.waitKey(1)
+                # key = cv2.waitKey(1)
 
-                if key == 27:
-                    rclpy.shutdown()
-                    break
+                # if key == 27:
+                #     rclpy.shutdown()
+                #     break
 
             except Exception as e:
 

@@ -1,43 +1,25 @@
 #!/usr/bin/env python3
 
-import os
-import sys
-import time
+from struct import pack
+
 import cv2
 import numpy as np
-import torch
-import threading
 
 import rclpy
 from rclpy.node import Node
-from sensor_msgs.msg import Image
-from geometry_msgs.msg import PointStamped
+
 from cv_bridge import CvBridge
-
-# Add s2m2 to path
-s2m2_path = os.path.join(
-    os.path.dirname(__file__),
-    '../../..',
-    'external',
-    's2m2'
-)
-
-if os.path.exists(os.path.join(s2m2_path, 'src')):
-    sys.path.insert(0, os.path.join(s2m2_path, 'src'))
-
-from s2m2.core.utils.model_utils import load_model, run_stereo_matching
+from geometry_msgs.msg import PointStamped
+from sensor_msgs.msg import Image, PointCloud2, PointField
+from visualization_msgs.msg import Marker
 
 
 class FruitDepth(Node):
     def __init__(self):
         super().__init__('fruit_depth')
 
-        self.declare_parameter('model_type', 'S')
-        self.declare_parameter('num_refine', 3)
-        self.declare_parameter('use_cuda', True)
-        self.declare_parameter('left_topic', '/zed/zed_node/left/color/rect/image')
-        self.declare_parameter('right_topic', '/zed/zed_node/right/color/rect/image')
         self.declare_parameter('mask_topic', '/fruit_mask')
+        self.declare_parameter('disparity_topic', '/disparity')
         self.declare_parameter('center_topic', '/fruit_center')
         self.declare_parameter('camera_frame', 'camera_link')
         self.declare_parameter('fx', 1397.19)
@@ -45,200 +27,331 @@ class FruitDepth(Node):
         self.declare_parameter('cx', 1081.38)
         self.declare_parameter('cy', 612.923)
         self.declare_parameter('baseline', 62.9944)
+        self.declare_parameter('min_depth', 0.05)
+        self.declare_parameter('max_depth', 10.0)
+        self.declare_parameter('min_points', 8)
+        self.declare_parameter('max_fit_points', 8000)
         self.declare_parameter('show_debug_windows', True)
+        # ---- RViz debug publishers ----
+        self.declare_parameter('publish_debug_rviz', True)
+        self.declare_parameter('debug_pointcloud_topic', '/fruit_depth/debug_points')
+        self.declare_parameter('debug_sphere_topic', '/fruit_depth/debug_sphere')
 
-        model_type = self.get_parameter('model_type').value
-        num_refine = self.get_parameter('num_refine').value
-        use_cuda = self.get_parameter('use_cuda').value
-        left_topic = self.get_parameter('left_topic').value
-        right_topic = self.get_parameter('right_topic').value
         mask_topic = self.get_parameter('mask_topic').value
+        disparity_topic = self.get_parameter('disparity_topic').value
         center_topic = self.get_parameter('center_topic').value
+        debug_pointcloud_topic = self.get_parameter('debug_pointcloud_topic').value
+        debug_sphere_topic = self.get_parameter('debug_sphere_topic').value
+
         self.camera_frame = self.get_parameter('camera_frame').value
         self.fx = float(self.get_parameter('fx').value)
         self.fy = float(self.get_parameter('fy').value)
         self.cx = float(self.get_parameter('cx').value)
         self.cy = float(self.get_parameter('cy').value)
         self.baseline = float(self.get_parameter('baseline').value) / 1000.0
+        self.min_depth = float(self.get_parameter('min_depth').value)
+        self.max_depth = float(self.get_parameter('max_depth').value)
+        self.min_points = int(self.get_parameter('min_points').value)
+        self.max_fit_points = int(self.get_parameter('max_fit_points').value)
         self.show_debug_windows = bool(self.get_parameter('show_debug_windows').value)
+        # ---- RViz debug publishers ----
+        self.publish_debug_rviz = bool(self.get_parameter('publish_debug_rviz').value)
 
-        self.device = torch.device('cuda:0' if (use_cuda and torch.cuda.is_available()) else 'cpu')
-        self.get_logger().info(f'Using device: {self.device}')
-
-        weights_path = os.path.join(
-            s2m2_path,
-            'weights',
-            'pretrain_weights'
-        )
-        if not os.path.exists(weights_path):
-            raise FileNotFoundError(f'Weights not found: {weights_path}')
-
-        self.model = load_model(weights_path, model_type, True, num_refine, self.device)
-        self.model.eval()
         self.bridge = CvBridge()
-
-        self.left_image = None
-        self.right_image = None
-        self.left_header = None
-        self.right_header = None
-        self.lock = threading.Lock()
+        self.last_center = None
+        self.last_radius = 0.0
+        self.latest_mask_msg = None
+        self.latest_disparity_msg = None
 
         self.center_publisher = self.create_publisher(PointStamped, center_topic, 1)
+        # ---- RViz debug publishers ----
+        if self.publish_debug_rviz:
+            self.debug_pointcloud_publisher = self.create_publisher(
+                PointCloud2,
+                debug_pointcloud_topic,
+                1
+            )
+            self.debug_sphere_publisher = self.create_publisher(
+                Marker,
+                debug_sphere_topic,
+                1
+            )
+        else:
+            self.debug_pointcloud_publisher = None
+            self.debug_sphere_publisher = None
 
-        self.create_subscription(Image, left_topic, self.left_callback, 10)
-        self.create_subscription(Image, right_topic, self.right_callback, 10)
-        self.create_subscription(Image, mask_topic, self.mask_callback, 10)
+        self.create_subscription(
+            Image,
+            mask_topic,
+            self.mask_callback,
+            10
+        )
+        self.create_subscription(
+            Image,
+            disparity_topic,
+            self.disparity_callback,
+            10
+        )
 
-        self.get_logger().info('FruitDepth node initialized')
-
-    def left_callback(self, msg):
-        try:
-            left = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
-            if left is None or left.size == 0:
-                self.get_logger().warn('Received empty left image')
-                return
-            if left.ndim == 3 and left.shape[2] == 4:
-                left = cv2.cvtColor(left, cv2.COLOR_BGRA2BGR)
-            with self.lock:
-                self.left_image = left.copy()
-                self.left_header = msg.header
-        except Exception as e:
-            self.get_logger().error(f'left_callback failed: {e}')
-
-    def right_callback(self, msg):
-        try:
-            right = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
-            if right is None or right.size == 0:
-                self.get_logger().warn('Received empty right image')
-                return
-            if right.ndim == 3 and right.shape[2] == 4:
-                right = cv2.cvtColor(right, cv2.COLOR_BGRA2BGR)
-            with self.lock:
-                self.right_image = right.copy()
-                self.right_header = msg.header
-        except Exception as e:
-            self.get_logger().error(f'right_callback failed: {e}')
+        self.get_logger().info(
+            f'FruitDepth initialized: mask={mask_topic}, disparity={disparity_topic}, '
+            f'center={center_topic}'
+        )
 
     def mask_callback(self, msg):
+        self.latest_mask_msg = msg
+        self.try_process_latest()
+
+    def disparity_callback(self, msg):
+        self.latest_disparity_msg = msg
+        self.try_process_latest()
+
+    def try_process_latest(self):
+        if self.latest_mask_msg is None:
+            self.get_logger().info('disparity received: waiting for mask')
+            return
+        if self.latest_disparity_msg is None:
+            self.get_logger().info('mask received: waiting for disparity')
+            return
+
+        mask_msg = self.latest_mask_msg
+        disparity_msg = self.latest_disparity_msg
+        self.latest_mask_msg = None
+        self.latest_disparity_msg = None
+
+        self.process_mask_disparity(mask_msg, disparity_msg)
+
+    def process_mask_disparity(self, mask_msg, disparity_msg):
         try:
-            mask = self.bridge.imgmsg_to_cv2(msg, desired_encoding='mono8')
-            if mask is None or mask.size == 0:
-                self.get_logger().warn('Received empty mask image')
-                return
-
-            with self.lock:
-                if self.left_image is None or self.right_image is None:
-                    self.get_logger().debug('Waiting for left/right images before processing mask')
-                    return
-                left = self.left_image.copy()
-                right = self.right_image.copy()
-
-            if mask.shape != left.shape[:2]:
-                mask = cv2.resize(mask, (left.shape[1], left.shape[0]), interpolation=cv2.INTER_NEAREST)
-
-            self.process_masked_depth(left, right, mask, msg.header)
+            mask = self.bridge.imgmsg_to_cv2(mask_msg, desired_encoding='mono8')
+            disparity = self.bridge.imgmsg_to_cv2(
+                disparity_msg,
+                desired_encoding='passthrough'
+            )
         except Exception as e:
-            self.get_logger().error(f'mask_callback failed: {e}')
-
-    def process_masked_depth(self, left, right, mask, mask_header):
-        left_rgb = cv2.cvtColor(left, cv2.COLOR_BGR2RGB)
-        right_rgb = cv2.cvtColor(right, cv2.COLOR_BGR2RGB)
-
-        left_torch = (
-            torch.from_numpy(left_rgb)
-            .permute(2, 0, 1)
-            .unsqueeze(0)
-            .float()
-            / 255.0
-        ).to(self.device)
-        right_torch = (
-            torch.from_numpy(right_rgb)
-            .permute(2, 0, 1)
-            .unsqueeze(0)
-            .float()
-            / 255.0
-        ).to(self.device)
-
-        try:
-            with torch.no_grad():
-                pred_disp, _, _, _, _ = run_stereo_matching(self.model, left_torch, right_torch, self.device)
-        except Exception as e:
-            self.get_logger().error(f'stereo matching failed: {e}')
+            self.get_logger().error(f'cv_bridge conversion failed: {e}')
             return
 
-        disp = pred_disp.squeeze().cpu().numpy().astype(np.float32)
-        mask_bin = mask > 0
-
-        if np.count_nonzero(mask_bin) < 10:
-            self.get_logger().warn('Mask has too few pixels for sphere fitting')
+        if mask is None or disparity is None or mask.size == 0 or disparity.size == 0:
+            self.get_logger().warn('Received empty mask or disparity')
             return
 
-        disp_mask = np.logical_and(mask_bin, disp > 0)
-        if np.count_nonzero(disp_mask) < 10:
-            self.get_logger().warn('No valid disparity in mask region')
+        disparity = np.asarray(disparity, dtype=np.float32)
+        if disparity.ndim == 3:
+            disparity = disparity[:, :, 0]
+
+        if mask.shape != disparity.shape:
+            mask = cv2.resize(
+                mask,
+                (disparity.shape[1], disparity.shape[0]),
+                interpolation=cv2.INTER_NEAREST
+            )
+
+        center, radius, fit_points = self.compute_sphere_from_mask_disparity(
+            mask,
+            disparity
+        )
+        if center is None:
             return
+        point_count = fit_points.shape[0]
 
-        ys, xs = np.where(disp_mask)
-        z = (self.fx * self.baseline) / disp[ys, xs]
-        x = (xs.astype(np.float32) - self.cx) * z / self.fx
-        y = (ys.astype(np.float32) - self.cy) * z / self.fy
-        points = np.stack([x, y, z], axis=1)
+        self.last_center = center
+        self.last_radius = radius
+        self.publish_center(center, disparity_msg.header)
+        # ---- RViz debug output ----
+        if self.publish_debug_rviz:
+            self.publish_rviz_debug(fit_points, center, radius, disparity_msg.header)
 
-        if points.shape[0] < 10:
-            self.get_logger().warn('Not enough 3D points for sphere fit')
-            return
-
-        center, radius = self.fit_sphere(points)
-        if center is None or np.isnan(radius):
-            self.get_logger().warn('Sphere fitting failed')
-            return
-
-        image_u = float(center[0] * self.fx / center[2] + self.cx)
-        image_v = float(center[1] * self.fy / center[2] + self.cy)
-
-        point_msg = PointStamped()
-        point_msg.header.stamp = self.get_clock().now().to_msg()
-        point_msg.header.frame_id = self.camera_frame
-        point_msg.point.x = image_u
-        point_msg.point.y = image_v
-        point_msg.point.z = float(center[2])
-        self.center_publisher.publish(point_msg)
-        self.get_logger().info(f'Published sphere center: u={image_u:.1f}, v={image_v:.1f}, z={center[2]:.3f} m')
+        self.get_logger().info(
+            f'Published fruit center in camera frame: '
+            f'x={center[0]:.4f}, y={center[1]:.4f}, z={center[2]:.4f} m, '
+            f'radius={radius:.4f} m, points={point_count}'
+        )
 
         if self.show_debug_windows:
-            overlay = left.copy()
-            cv2.circle(overlay, (int(image_u), int(image_v)), 8, (0, 0, 255), 3)
-            cv2.putText(
-                overlay,
-                f'Z={center[2]:.2f}m',
-                (int(image_u) + 10, int(image_v) - 10),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.8,
-                (0, 255, 0),
-                2,
-            )
-            cv2.namedWindow('FruitDepth Overlay', cv2.WINDOW_NORMAL)
-            cv2.imshow('FruitDepth Overlay', overlay)
-            cv2.waitKey(1)
+            self.show_debug(mask, disparity, center)
+
+    def compute_sphere_from_mask_disparity(self, mask, disparity):
+        mask_bin = mask > 0
+        valid = (
+            mask_bin
+            & np.isfinite(disparity)
+            & (disparity > 0.0)
+        )
+
+        if np.count_nonzero(mask_bin) < self.min_points:
+            self.get_logger().warn('Mask has too few pixels for sphere fitting')
+            return None, np.nan, np.empty((0, 3), dtype=np.float64)
+
+        if np.count_nonzero(valid) < self.min_points:
+            self.get_logger().warn('No valid disparity in mask region')
+            return None, np.nan, np.empty((0, 3), dtype=np.float64)
+
+        ys, xs = np.where(valid)
+        d = disparity[ys, xs]
+        z = (self.fx * self.baseline) / d
+        depth_valid = np.isfinite(z) & (z >= self.min_depth) & (z <= self.max_depth)
+
+        xs = xs[depth_valid].astype(np.float64)
+        ys = ys[depth_valid].astype(np.float64)
+        z = z[depth_valid].astype(np.float64)
+
+        if z.size < self.min_points:
+            self.get_logger().warn('Not enough depth-valid points in mask region')
+            return None, np.nan, np.empty((0, 3), dtype=np.float64)
+
+        x = (xs - self.cx) * z / self.fx
+        y = (ys - self.cy) * z / self.fy
+        points = np.column_stack((x, y, z))
+
+        if self.max_fit_points > 0 and points.shape[0] > self.max_fit_points:
+            idx = np.linspace(0, points.shape[0] - 1, self.max_fit_points).astype(np.int64)
+            points = points[idx]
+
+        points = self.filter_points(points)
+        if points.shape[0] < self.min_points:
+            self.get_logger().warn('Not enough valid points after filtering')
+            return None, np.nan, points
+
+        center, radius = self.fit_sphere(points)
+        if center is None or not np.isfinite(radius):
+            self.get_logger().warn('Sphere fitting failed')
+            return None, np.nan, points
+
+        return center, radius, points
+
+    def filter_points(self, points):
+        centroid = np.mean(points, axis=0)
+        dists = np.linalg.norm(points - centroid, axis=1)
+        median_dist = np.median(dists)
+        mad = np.median(np.abs(dists - median_dist))
+
+        if mad <= 1e-6:
+            threshold = median_dist + 0.02
+        else:
+            threshold = median_dist + 2.0 * mad
+
+        return points[dists <= threshold]
 
     def fit_sphere(self, points):
-        x = points[:, 0]
-        y = points[:, 1]
-        z = points[:, 2]
-        A = np.column_stack([x, y, z, np.ones_like(x)])
-        b = -(x ** 2 + y ** 2 + z ** 2)
+        # x^2 + y^2 + z^2 - 2*cx*x - 2*cy*y - 2*cz*z + c0 = 0
+        a = np.column_stack(
+            (2.0 * points, np.ones(points.shape[0], dtype=np.float64))
+        )
+        b = np.sum(points * points, axis=1)
+
         try:
-            sol, _, _, _ = np.linalg.lstsq(A, b, rcond=None)
-        except Exception as e:
-            self.get_logger().error(f'sphere least squares failed: {e}')
+            params, _, _, _ = np.linalg.lstsq(a, b, rcond=None)
+        except np.linalg.LinAlgError as e:
+            self.get_logger().warn(f'Sphere least-squares failed: {e}')
             return None, np.nan
 
-        a, b_val, c, d = sol
-        center = np.array([-a / 2.0, -b_val / 2.0, -c / 2.0], dtype=np.float32)
-        radius_sq = np.dot(center, center) - d
-        if radius_sq <= 0:
-            return center, np.nan
-        return center, float(np.sqrt(radius_sq))
+        cx, cy, cz, c0 = params
+        radius_sq = cx * cx + cy * cy + cz * cz + c0
+        if radius_sq <= 0.0 or not np.isfinite(radius_sq):
+            return None, np.nan
+
+        center = np.array([cx, cy, cz], dtype=np.float64)
+        radius = float(np.sqrt(radius_sq))
+        return center, radius
+
+    def publish_center(self, center, source_header):
+        point_msg = PointStamped()
+        point_msg.header.stamp = source_header.stamp
+        point_msg.header.frame_id = self.camera_frame
+        point_msg.point.x = float(center[0])
+        point_msg.point.y = float(center[1])
+        point_msg.point.z = float(center[2])
+        self.center_publisher.publish(point_msg)
+
+    # ---- RViz debug output ----
+    def publish_rviz_debug(self, points, center, radius, source_header):
+        if points.size > 0:
+            self.debug_pointcloud_publisher.publish(
+                self.create_debug_pointcloud_msg(points, source_header)
+            )
+        self.debug_sphere_publisher.publish(
+            self.create_debug_sphere_marker(center, radius, source_header)
+        )
+
+    def create_debug_pointcloud_msg(self, points, source_header):
+        msg = PointCloud2()
+        msg.header.stamp = source_header.stamp
+        msg.header.frame_id = self.camera_frame
+        msg.height = 1
+        msg.width = int(points.shape[0])
+        msg.fields = [
+            PointField(name='x', offset=0, datatype=PointField.FLOAT32, count=1),
+            PointField(name='y', offset=4, datatype=PointField.FLOAT32, count=1),
+            PointField(name='z', offset=8, datatype=PointField.FLOAT32, count=1),
+            PointField(name='rgb', offset=12, datatype=PointField.FLOAT32, count=1),
+        ]
+        msg.is_bigendian = False
+        msg.point_step = 16
+        msg.row_step = msg.point_step * msg.width
+        msg.is_dense = False
+
+        rgb = np.frombuffer(np.uint32(0x00FFCC).tobytes(), dtype=np.float32)[0]
+        msg.data = b''.join(
+            pack('ffff', float(p[0]), float(p[1]), float(p[2]), float(rgb))
+            for p in points
+        )
+        return msg
+
+    def create_debug_sphere_marker(self, center, radius, source_header):
+        marker = Marker()
+        marker.header.stamp = source_header.stamp
+        marker.header.frame_id = self.camera_frame
+        marker.ns = 'fruit_depth_fit'
+        marker.id = 0
+        marker.type = Marker.SPHERE
+        marker.action = Marker.ADD
+        marker.pose.position.x = float(center[0])
+        marker.pose.position.y = float(center[1])
+        marker.pose.position.z = float(center[2])
+        marker.pose.orientation.w = 1.0
+        diameter = float(radius * 2.0)
+        marker.scale.x = diameter
+        marker.scale.y = diameter
+        marker.scale.z = diameter
+        marker.color.r = 0.1
+        marker.color.g = 1.0
+        marker.color.b = 0.2
+        marker.color.a = 0.35
+        return marker
+
+    def show_debug(self, mask, disparity, center):
+        disp_vis = np.nan_to_num(disparity, nan=0.0, posinf=0.0, neginf=0.0)
+        valid_disp = disp_vis[np.isfinite(disp_vis) & (disp_vis > 0.0)]
+        if valid_disp.size > 0:
+            lo = float(np.percentile(valid_disp, 2))
+            hi = float(np.percentile(valid_disp, 98))
+            if hi > lo:
+                disp_u8 = np.clip((disp_vis - lo) * 255.0 / (hi - lo), 0, 255).astype(np.uint8)
+            else:
+                disp_u8 = np.zeros_like(disp_vis, dtype=np.uint8)
+        else:
+            disp_u8 = np.zeros_like(disp_vis, dtype=np.uint8)
+
+        color = cv2.applyColorMap(disp_u8, cv2.COLORMAP_JET)
+        overlay = color.copy()
+        overlay[mask > 0] = cv2.addWeighted(
+            color[mask > 0],
+            0.5,
+            np.full_like(color[mask > 0], (0, 0, 255)),
+            0.5,
+            0
+        )
+
+        if center[2] > 0.0:
+            u = int(round(center[0] * self.fx / center[2] + self.cx))
+            v = int(round(center[1] * self.fy / center[2] + self.cy))
+            if 0 <= u < overlay.shape[1] and 0 <= v < overlay.shape[0]:
+                cv2.circle(overlay, (u, v), 8, (0, 255, 0), 2)
+
+        # cv2.namedWindow('FruitDepth Masked Disparity', cv2.WINDOW_NORMAL)
+        # cv2.imshow('FruitDepth Masked Disparity', overlay)
+        # cv2.waitKey(1)
 
 
 def main(args=None):

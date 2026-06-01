@@ -22,6 +22,7 @@ setup(
         'console_scripts': [
             'yolo_node = yolo_detector.yolo_node:main',
             'fruit_detector = yolo_detector.fruit_detector:main',
+            'choose_circle = yolo_detector.choose_circle:main',
         ],
     },
 )
