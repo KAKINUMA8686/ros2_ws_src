@@ -20,25 +20,34 @@ class CircleAnnotation(Node):
         super().__init__('circle_annotation')
 
         self.declare_parameter('left_topic', '/zed/zed_node/left/color/rect/image')
+        self.declare_parameter('right_topic', '/zed/zed_node/right/color/rect/image')
         self.declare_parameter('window_name', 'Circle Annotation')
-        self.declare_parameter('save_dir', os.path.join(os.path.dirname(__file__), '..', 'annotation_outputs'))
-
+        self.declare_parameter(
+            'save_dir',
+            os.path.expanduser('~/workspace/ros2_ws/src/annotation/annotation_outputs')
+        )
         left_topic = self.get_parameter('left_topic').value
+        right_topic = self.get_parameter('right_topic').value
         self.window_name = self.get_parameter('window_name').value
         self.save_dir = os.path.abspath(self.get_parameter('save_dir').value)
 
         self.bridge = CvBridge()
-        self.latest_image = None
-        self.latest_header = None
+        self.latest_left_image = None
+        self.latest_right_image = None
+        self.latest_left_header = None
+        self.latest_right_header = None
 
         self.circles = []
+        self.selected_circle_index = None
         self.drag_start = None
         self.drag_current = None
         self.dragging = False
 
         os.makedirs(self.save_dir, exist_ok=True)
+        os.makedirs(os.path.join(self.save_dir, 'jsons'), exist_ok=True)
 
-        self.create_subscription(Image, left_topic, self.image_callback, 10)
+        self.create_subscription(Image, left_topic, self.image_callback_left, 10)
+        self.create_subscription(Image, right_topic, self.image_callback_right, 10)
 
         cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(self.window_name, 1280, 720)
@@ -69,16 +78,27 @@ class CircleAnnotation(Node):
             return cv2.cvtColor(image, cv2.COLOR_BGRA2BGR)
         return image
 
-    def image_callback(self, msg):
+    def image_callback_left(self, msg):
         try:
             image = self.image_msg_to_bgr(msg)
             if image is None or image.size == 0:
-                self.get_logger().warn('Received empty image')
+                self.get_logger().warn('Received empty left image')
                 return
-            self.latest_image = image.copy()
-            self.latest_header = msg.header
+            self.latest_left_image = image.copy()
+            self.latest_left_header = msg.header
         except Exception as exc:
-            self.get_logger().error(f'image_callback failed: {exc}')
+            self.get_logger().error(f'left image callback failed: {exc}')
+
+    def image_callback_right(self, msg):
+        try:
+            image = self.image_msg_to_bgr(msg)
+            if image is None or image.size == 0:
+                self.get_logger().warn('Received empty right image')
+                return
+            self.latest_right_image = image.copy()
+            self.latest_right_header = msg.header
+        except Exception as exc:
+            self.get_logger().error(f'right image callback failed: {exc}')
 
     def mouse_callback(self, event, x, y, flags, userdata):
         if event == cv2.EVENT_LBUTTONDOWN:
@@ -90,7 +110,69 @@ class CircleAnnotation(Node):
         elif event == cv2.EVENT_LBUTTONUP and self.dragging:
             self.drag_current = (x, y)
             self.dragging = False
-            self.add_circle_from_drag()
+
+            dx = self.drag_current[0] - self.drag_start[0]
+            dy = self.drag_current[1] - self.drag_start[1]
+            radius = int(round(np.hypot(dx, dy)))
+            if radius < 5:
+                self.selected_circle_index = self.find_circle_at(x, y)
+                self.get_logger().info(
+                    f'Selected circle index={self.selected_circle_index} at ({x}, {y})'
+                )
+            else:
+                self.add_circle_from_drag()
+
+    def find_circle_at(self, x, y):
+        for idx, circle in enumerate(self.circles):
+            cx, cy = circle['center']
+            radius = circle['radius']
+            if (x - cx) ** 2 + (y - cy) ** 2 <= radius ** 2:
+                return idx
+        return None
+
+    def prompt_for_value_for_last_circle(self):
+        target_index = len(self.circles) - 1
+        if target_index < 0 or target_index >= len(self.circles):
+            return
+
+        try:
+            value_text = input(
+                f'Enter numeric value for circle #{target_index + 1} (blank to skip): '
+            ).strip()
+            if value_text == '':
+                self.circles[target_index]['value'] = None
+                return
+            value = float(value_text)
+            self.circles[target_index]['value'] = value
+            self.get_logger().info(
+                f'Assigned value {value} to circle #{target_index + 1}'
+            )
+        except Exception as exc:
+            self.get_logger().error(f'Failed to parse numeric value: {exc}')
+
+    def assign_value_to_selected_circle(self):
+        target_index = self.selected_circle_index
+        if target_index is None and self.circles:
+            target_index = len(self.circles) - 1
+
+        if target_index is None or target_index < 0 or target_index >= len(self.circles):
+            self.get_logger().warn('No circle selected for value input')
+            return
+
+        try:
+            value_text = input(
+                f'Enter numeric value for circle #{target_index + 1} (blank to skip): '
+            ).strip()
+            if value_text == '':
+                self.circles[target_index]['value'] = None
+                return
+            value = float(value_text)
+            self.circles[target_index]['value'] = value
+            self.get_logger().info(
+                f'Assigned value {value} to circle #{target_index + 1}'
+            )
+        except Exception as exc:
+            self.get_logger().error(f'Failed to parse numeric value: {exc}')
 
     def add_circle_from_drag(self):
         if self.drag_start is None or self.drag_current is None:
@@ -104,60 +186,71 @@ class CircleAnnotation(Node):
             return
 
         cx, cy = self.drag_start
+        self.selected_circle_index = len(self.circles)
         self.circles.append({
             'center': (int(cx), int(cy)),
             'radius': int(radius),
+            'value': None,
             'created_at': datetime.now().isoformat(timespec='seconds')
         })
         self.get_logger().info(
             f'Added circle #{len(self.circles)}: center={self.drag_start}, radius={radius}'
         )
+        self.prompt_for_value_for_last_circle()
 
     def save_current_frame(self):
-        if self.latest_image is None:
-            self.get_logger().warn('No image available to save')
+        if self.latest_left_image is None or self.latest_right_image is None:
+            self.get_logger().warn('Need both left and right images to save')
             return
 
         timestamp = datetime.now().strftime('%Y%m%d_%H%M%S_%f')
-        original_path = os.path.join(self.save_dir, f'original_{timestamp}.png')
-        annotated_path = os.path.join(self.save_dir, f'annotated_{timestamp}.png')
-        info_path = os.path.join(self.save_dir, f'circles_{timestamp}.json')
+        left_path = os.path.join(self.save_dir, f'left_{timestamp}.png')
+        right_path = os.path.join(self.save_dir, f'right_{timestamp}.png')
+        circle_left_path = os.path.join(self.save_dir, f'circle_left_{timestamp}.png')
+        info_path = os.path.join(self.save_dir, "jsons", f'circles_{timestamp}.json')
 
-        cv2.imwrite(original_path, self.latest_image)
+        cv2.imwrite(left_path, self.latest_left_image)
+        cv2.imwrite(right_path, self.latest_right_image)
 
-        annotated = self.latest_image.copy()
+        annotated = self.latest_left_image.copy()
         for idx, circle in enumerate(self.circles, start=1):
             cx, cy = circle['center']
             radius = circle['radius']
             cv2.circle(annotated, (int(cx), int(cy)), int(radius), (0, 255, 255), 2)
-            cv2.putText(
-                annotated,
-                f'#{idx} r={radius}',
-                (int(cx) + 8, int(cy) - 8),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (0, 255, 255),
-                1,
-            )
+            if circle.get('value') is not None:
+                cv2.putText(
+                    annotated,
+                    f'{circle["value"]:.2f}'.rstrip('0').rstrip('.'),
+                    (int(cx) - 20, int(cy) + 5),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0,
+                    (0, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
 
-        cv2.imwrite(annotated_path, annotated)
+        cv2.imwrite(circle_left_path, annotated)
 
         info = {
             'timestamp': timestamp,
-            'image_width': int(self.latest_image.shape[1]),
-            'image_height': int(self.latest_image.shape[0]),
+            'left_width': int(self.latest_left_image.shape[1]),
+            'left_height': int(self.latest_left_image.shape[0]),
+            'right_width': int(self.latest_right_image.shape[1]),
+            'right_height': int(self.latest_right_image.shape[0]),
             'circles': [
                 {
                     'index': idx,
                     'center_x': int(circle['center'][0]),
                     'center_y': int(circle['center'][1]),
                     'radius': int(circle['radius']),
+                    'value': circle.get('value'),
                     'created_at': circle['created_at'],
                 }
                 for idx, circle in enumerate(self.circles, start=1)
             ],
-            'original_image': os.path.basename(original_path),
-            'annotated_image': os.path.basename(annotated_path),
+            'left_image': os.path.basename(left_path),
+            'right_image': os.path.basename(right_path),
+            'circle_left_image': os.path.basename(circle_left_path),
         }
         with open(info_path, 'w', encoding='utf-8') as fp:
             json.dump(info, fp, indent=2, ensure_ascii=False)
@@ -167,23 +260,28 @@ class CircleAnnotation(Node):
         )
 
     def render(self):
-        if self.latest_image is None:
+        if self.latest_left_image is None:
             return
 
-        display = self.latest_image.copy()
+        display = self.latest_left_image.copy()
         for idx, circle in enumerate(self.circles, start=1):
             cx, cy = circle['center']
             radius = circle['radius']
-            cv2.circle(display, (int(cx), int(cy)), int(radius), (0, 255, 255), 2)
-            cv2.putText(
-                display,
-                f'#{idx}',
-                (int(cx) + 8, int(cy) - 8),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (0, 255, 255),
-                1,
-            )
+            color = (0, 255, 255)
+            if idx - 1 == self.selected_circle_index:
+                color = (255, 255, 0)
+            cv2.circle(display, (int(cx), int(cy)), int(radius), color, 2)
+            if circle.get('value') is not None:
+                cv2.putText(
+                    display,
+                    f'{circle["value"]:.2f}'.rstrip('0').rstrip('.'),
+                    (int(cx) - 18, int(cy) + 6),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0,
+                    (0, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
 
         if self.dragging and self.drag_start is not None and self.drag_current is not None:
             radius = int(round(np.hypot(
@@ -194,12 +292,12 @@ class CircleAnnotation(Node):
 
         cv2.putText(
             display,
-            'Drag to add circles. Enter=save. C=clear. Q=quit.',
+            'Drag to add circles. Enter=save. C=clear. Q=quit. V=assign value.',
             (10, 25),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.6,
+            0.8,
             (255, 255, 255),
-            1,
+            2,
             cv2.LINE_AA,
         )
 
@@ -207,6 +305,8 @@ class CircleAnnotation(Node):
         key = cv2.waitKey(1) & 0xFF
         if key in (13, 10):
             self.save_current_frame()
+        elif key == ord('v') or key == ord('V'):
+            self.assign_value_to_selected_circle()
         elif key == ord('c') or key == ord('C'):
             self.circles.clear()
             self.get_logger().info('Cleared all circles')

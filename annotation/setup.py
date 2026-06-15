@@ -17,11 +17,7 @@ setup(
     maintainer_email='kakiharu2016@g.ecc.u-tokyo.ac.jp',
     description='TODO: Package description',
     license='TODO: License declaration',
-    extras_require={
-        'test': [
-            'pytest',
-        ],
-    },
+    tests_require=['pytest'],
     entry_points={
         'console_scripts': [
             'circle_annotation = annotation.circle_annotation:main',
