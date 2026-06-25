@@ -17,14 +17,60 @@ from std_msgs.msg import Bool
 from cv_bridge import CvBridge
 from message_filters import ApproximateTimeSynchronizer, Subscriber
 
-# Add s2m2 to path
-s2m2_path = os.path.join(
-    os.path.dirname(__file__),
-    '../../..',
-    'external',
-    's2m2'
-)
+# Locate s2m2 path robustly: prefer env var, installed package, or workspace repo
+def find_s2m2_path():
+    # 1) explicit override
+    env = os.environ.get('S2M2_PATH')
+    if env:
+        env = os.path.abspath(env)
+        if os.path.exists(env):
+            if os.path.isdir(os.path.join(env, 'weights', 'pretrain_weights')):
+                return env
+            if os.path.basename(env) in ('pretrain_weights', 'weights'):
+                return os.path.dirname(env)
+            return env
 
+    # 2) installed package (importable)
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec('s2m2')
+        if spec and getattr(spec, 'submodule_search_locations', None):
+            candidate = os.path.abspath(list(spec.submodule_search_locations)[0])
+            for _ in range(8):
+                if os.path.isdir(os.path.join(candidate, 'weights', 'pretrain_weights')):
+                    return candidate
+                parent = os.path.dirname(candidate)
+                if parent == candidate:
+                    break
+                candidate = parent
+    except Exception:
+        pass
+
+    # 3) search upward from this file for external/s2m2 (workspace layout)
+    here = os.path.abspath(os.path.dirname(__file__))
+    for _ in range(8):
+        candidate = os.path.join(here, 'external', 's2m2')
+        if os.path.exists(candidate):
+            return os.path.abspath(candidate)
+        parent = os.path.dirname(here)
+        if parent == here:
+            break
+        here = parent
+
+    return None
+
+
+s2m2_path = find_s2m2_path()
+if s2m2_path is None:
+    # fallback to the original relative path for older workspace layouts
+    s2m2_path = os.path.join(
+        os.path.dirname(__file__),
+        '../../..',
+        'external',
+        's2m2'
+    )
+
+# If the repo has a `src` dir (dev layout), add it to sys.path so local imports work.
 if os.path.exists(os.path.join(s2m2_path, 'src')):
     sys.path.insert(0, os.path.join(s2m2_path, 'src'))
 

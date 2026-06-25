@@ -237,9 +237,11 @@ class FruitDetector(Node):
 
         if hasattr(result, 'boxes') and len(result.boxes) > 0:
             xyxy = result.boxes.xyxy.cpu().numpy()
-            for x1, y1, x2, y2, *_ in xyxy:
-                x1, y1, x2, y2 = map(int, [x1, y1, x2, y2])
-                cv2.rectangle(mask, (x1, y1), (x2, y2), color=255, thickness=-1)
+            areas = (xyxy[:, 2] - xyxy[:, 0]) * (xyxy[:, 3] - xyxy[:, 1])
+            largest_idx = int(np.argmax(areas))
+            x1, y1, x2, y2 = xyxy[largest_idx]
+            x1, y1, x2, y2 = map(int, [x1, y1, x2, y2])
+            cv2.rectangle(mask, (x1, y1), (x2, y2), color=255, thickness=-1)
 
         return mask
 
