@@ -1,0 +1,20 @@
+{
+  "timestamp": "20260630_112831_608563",
+  "left_width": 2208,
+  "left_height": 1242,
+  "right_width": 2208,
+  "right_height": 1242,
+  "circles": [
+    {
+      "index": 1,
+      "center_x": 1047,
+      "center_y": 594,
+      "radius": 243,
+      "value": 44.0,
+      "created_at": "2026-06-30T11:28:06"
+    }
+  ],
+  "left_image": "left_20260630_112831_608563.png",
+  "right_image": "right_20260630_112831_608563.png",
+  "circle_left_image": "circle_left_20260630_112831_608563.png"
+}

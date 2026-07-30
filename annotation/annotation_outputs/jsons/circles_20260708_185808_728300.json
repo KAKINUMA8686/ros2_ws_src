@@ -1,0 +1,36 @@
+{
+  "timestamp": "20260708_185808_728300",
+  "left_width": 2208,
+  "left_height": 1242,
+  "right_width": 2208,
+  "right_height": 1242,
+  "circles": [
+    {
+      "index": 1,
+      "center_x": 844,
+      "center_y": 472,
+      "radius": 115,
+      "value": 41.2,
+      "created_at": "2026-07-08T18:57:44"
+    },
+    {
+      "index": 2,
+      "center_x": 1423,
+      "center_y": 538,
+      "radius": 112,
+      "value": 32.5,
+      "created_at": "2026-07-08T18:57:53"
+    },
+    {
+      "index": 3,
+      "center_x": 1714,
+      "center_y": 851,
+      "radius": 105,
+      "value": 40.2,
+      "created_at": "2026-07-08T18:58:04"
+    }
+  ],
+  "left_image": "left_20260708_185808_728300.png",
+  "right_image": "right_20260708_185808_728300.png",
+  "circle_left_image": "circle_left_20260708_185808_728300.png"
+}

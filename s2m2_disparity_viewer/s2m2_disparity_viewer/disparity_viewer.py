@@ -84,7 +84,7 @@ class DisparityViewer(Node):
         super().__init__('disparity_viewer')
 
         # Parameters
-        self.declare_parameter('model_type', 'S')
+        self.declare_parameter('model_type', 'L')
         self.declare_parameter('num_refine', 3)
         self.declare_parameter('use_cuda', True)
         self.declare_parameter('debug_view', False)
@@ -105,36 +105,10 @@ class DisparityViewer(Node):
 
         self.get_logger().info(f'Using device: {self.device}')
 
-        # Load model
-        weights_path = os.path.join(
-            s2m2_path,
-            'weights',
-            'pretrain_weights'
-        )
-
-        if not os.path.exists(weights_path):
-            raise FileNotFoundError(
-                f'Weights not found: {weights_path}'
-            )
-
-        self.model = load_model(
-            weights_path,
-            model_type,
-            True,
-            num_refine,
-            self.device
-        )
-
-        self.model.eval()
-
-        self.get_logger().info(
-            f'S2M2 model loaded: {model_type}'
-        )
-
         self.bridge = CvBridge()
 
         # Topics
-        self.declare_parameter('start_thinning_topic', '/start_thinning')
+        self.declare_parameter('start_thinning_topic', '/start_thinning_d')
         self.declare_parameter('disparity_topic', '/disparity')
         self.declare_parameter('left_topic', '/zed/zed_node/left/color/rect/image')
         self.declare_parameter('right_topic', '/zed/zed_node/right/color/rect/image')
@@ -198,6 +172,32 @@ class DisparityViewer(Node):
         )
 
         self.processing_thread.start()
+
+        # Load model
+        weights_path = os.path.join(
+            s2m2_path,
+            'weights',
+            'pretrain_weights'
+        )
+
+        if not os.path.exists(weights_path):
+            raise FileNotFoundError(
+                f'Weights not found: {weights_path}'
+            )
+
+        self.model = load_model(
+            weights_path,
+            model_type,
+            True,
+            num_refine,
+            self.device
+        )
+
+        self.model.eval()
+
+        self.get_logger().info(
+            f'S2M2 model loaded: {model_type}'
+        )
 
         self.get_logger().info(
             'DisparityViewer initialized'
@@ -329,7 +329,7 @@ class DisparityViewer(Node):
                         self.left_image is None
                         or self.right_image is None
                     ):
-                        time.sleep(0.01)
+                        time.sleep(0.001)
                         continue
 
                     if self.processing or not self.needs_processing:

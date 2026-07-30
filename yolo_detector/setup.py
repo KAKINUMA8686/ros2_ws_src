@@ -1,4 +1,5 @@
 from setuptools import find_packages, setup
+from glob import glob
 
 package_name = 'yolo_detector'
 
@@ -8,8 +9,9 @@ setup(
     packages=find_packages(exclude=['test']),
     data_files=[
         ('share/ament_index/resource_index/packages',
-            ['resource/' + package_name]),
-        ('share/' + package_name, ['package.xml']),
+            ['resource/yolo_detector']),
+        ('share/yolo_detector', ['package.xml']),
+        ('share/yolo_detector/weights', glob('yolo_detector/weights/*.pt')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -23,6 +25,7 @@ setup(
             'yolo_node = yolo_detector.yolo_node:main',
             'fruit_detector = yolo_detector.fruit_detector:main',
             'choose_circle = yolo_detector.choose_circle:main',
+            'choose_yolo = yolo_detector.choose_yolo:main',
         ],
     },
 )

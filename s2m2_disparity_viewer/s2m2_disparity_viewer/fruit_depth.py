@@ -4,6 +4,8 @@ from struct import pack
 
 import cv2
 import numpy as np
+import open3d as o3d
+from std_msgs.msg import Bool
 
 import rclpy
 from rclpy.node import Node
@@ -29,6 +31,7 @@ class FruitDepth(Node):
         self.declare_parameter('baseline', 62.9944)
         self.declare_parameter('min_depth', 0.05)
         self.declare_parameter('max_depth', 10.0)
+        self.declare_parameter('max_radius', 0.1)
         self.declare_parameter('min_points', 8)
         self.declare_parameter('max_fit_points', 8000)
         self.declare_parameter('show_debug_windows', True)
@@ -36,8 +39,10 @@ class FruitDepth(Node):
         self.declare_parameter('publish_debug_rviz', True)
         self.declare_parameter('debug_pointcloud_topic', '/fruit_depth/debug_points')
         self.declare_parameter('debug_sphere_topic', '/fruit_depth/debug_sphere')
+        self.declare_parameter('result_topic', '/fruit_detector/success')
 
         mask_topic = self.get_parameter('mask_topic').value
+        result_topic = self.get_parameter('result_topic').value
         disparity_topic = self.get_parameter('disparity_topic').value
         center_topic = self.get_parameter('center_topic').value
         debug_pointcloud_topic = self.get_parameter('debug_pointcloud_topic').value
@@ -51,6 +56,7 @@ class FruitDepth(Node):
         self.baseline = float(self.get_parameter('baseline').value) / 1000.0
         self.min_depth = float(self.get_parameter('min_depth').value)
         self.max_depth = float(self.get_parameter('max_depth').value)
+        self.max_radius = float(self.get_parameter('max_radius').value)
         self.min_points = int(self.get_parameter('min_points').value)
         self.max_fit_points = int(self.get_parameter('max_fit_points').value)
         self.show_debug_windows = bool(self.get_parameter('show_debug_windows').value)
@@ -64,6 +70,7 @@ class FruitDepth(Node):
         self.latest_disparity_msg = None
 
         self.center_publisher = self.create_publisher(PointStamped, center_topic, 1)
+        self.result_publisher = self.create_publisher(Bool, result_topic, 1)
         # ---- RViz debug publishers ----
         if self.publish_debug_rviz:
             self.debug_pointcloud_publisher = self.create_publisher(
@@ -122,6 +129,8 @@ class FruitDepth(Node):
         self.process_mask_disparity(mask_msg, disparity_msg)
 
     def process_mask_disparity(self, mask_msg, disparity_msg):
+        success = False
+        result_msg = Bool()
         try:
             mask = self.bridge.imgmsg_to_cv2(mask_msg, desired_encoding='mono8')
             disparity = self.bridge.imgmsg_to_cv2(
@@ -153,6 +162,16 @@ class FruitDepth(Node):
         )
         if center is None:
             return
+        if radius > self.max_radius:
+            self.get_logger().warn(f'Skip publishing: radius too large ({radius:.4f} m)')
+            success = False
+            result_msg.data = success
+            self.result_publisher.publish(result_msg)
+            # return
+        else:
+            success = True
+            result_msg.data = success
+            self.result_publisher.publish(result_msg)
         point_count = fit_points.shape[0]
 
         self.last_center = center
@@ -213,25 +232,88 @@ class FruitDepth(Node):
             self.get_logger().warn('Not enough valid points after filtering')
             return None, np.nan, points
 
-        center, radius = self.fit_sphere(points)
+        center, radius, itel = self.fit_sphere_ransac(points)
         if center is None or not np.isfinite(radius):
             self.get_logger().warn('Sphere fitting failed')
             return None, np.nan, points
 
         return center, radius, points
 
+    # def filter_points(self, points):
+    #     if points.shape[0] == 0:
+    #         return points
+
+    #     z = points[:, 2]
+    #     mask = np.isfinite(z) & (z > 0.05) & (z < 10.0)
+    #     points = points[mask]
+
+    #     if points.shape[0] < 12:
+    #         return points
+
+    #     pcd = o3d.geometry.PointCloud()
+    #     pcd.points = o3d.utility.Vector3dVector(points.astype(np.float64))
+    #     cl, _ = pcd.remove_statistical_outlier(
+    #         nb_neighbors=20,
+    #         std_ratio=2.0
+    #     )
+    #     return np.asarray(cl.points)
+
     def filter_points(self, points):
-        centroid = np.mean(points, axis=0)
-        dists = np.linalg.norm(points - centroid, axis=1)
-        median_dist = np.median(dists)
-        mad = np.median(np.abs(dists - median_dist))
+        if points.shape[0] == 0:
+            return points
 
-        if mad <= 1e-6:
-            threshold = median_dist + 0.02
-        else:
-            threshold = median_dist + 2.0 * mad
+        # ------------------------
+        # Z filtering
+        # ------------------------
+        z = points[:, 2]
+        mask = np.isfinite(z) & (z > 0.05) & (z < 10.0)
+        points = points[mask]
 
-        return points[dists <= threshold]
+        if points.shape[0] < 12:
+            return points
+
+        # ------------------------
+        # Statistical Outlier Removal
+        # ------------------------
+        pcd = o3d.geometry.PointCloud()
+        pcd.points = o3d.utility.Vector3dVector(points.astype(np.float64))
+
+        pcd, _ = pcd.remove_statistical_outlier(
+            nb_neighbors=20,
+            std_ratio=2.0
+        )
+
+        points = np.asarray(pcd.points)
+
+        if points.shape[0] < 12:
+            return points
+
+        # ------------------------
+        # DBSCAN clustering
+        # ------------------------
+        labels = np.array(
+            pcd.cluster_dbscan(
+                eps=0.01,          # m単位です
+                min_points=20,
+                print_progress=False
+            )
+        )
+
+        valid = labels >= 0
+        if not np.any(valid):
+            self.get_logger().warn("No valid cluster found.")
+            return np.empty((0, 3))
+
+        unique, counts = np.unique(labels[valid], return_counts=True)
+        largest_cluster = unique[np.argmax(counts)]
+
+        points = np.asarray(pcd.points)[labels == largest_cluster]
+
+        self.get_logger().info(
+            f"DBSCAN: {len(unique)} clusters, largest={points.shape[0]} points"
+        )
+
+        return points
 
     def fit_sphere(self, points):
         # x^2 + y^2 + z^2 - 2*cx*x - 2*cy*y - 2*cz*z + c0 = 0
@@ -254,6 +336,50 @@ class FruitDepth(Node):
         center = np.array([cx, cy, cz], dtype=np.float64)
         radius = float(np.sqrt(radius_sq))
         return center, radius
+    
+    def fit_sphere_ransac(self, points, n_iterations=200, min_inliers=30):
+        if points.shape[0] < 4:
+            return None, np.nan, None
+
+        centroid = np.mean(points, axis=0)
+        radius_est = np.mean(np.linalg.norm(points - centroid, axis=1))
+        threshold = max(0.02, 0.03 * radius_est)
+
+        best_inliers = None
+        best_count = 0
+        best_score = np.inf
+
+        for _ in range(n_iterations):
+            idx = np.random.choice(points.shape[0], 4, replace=False)
+            sample = points[idx]
+            center, radius = self.fit_sphere(sample)
+            if center is None or not np.isfinite(radius):
+                continue
+
+            residuals = np.abs(np.linalg.norm(points - center, axis=1) - radius)
+            inliers = residuals <= threshold
+            count = int(np.count_nonzero(inliers))
+            if count < min_inliers:
+                continue
+
+            score = float(np.mean(residuals[inliers]))
+            if count > best_count or (count == best_count and score < best_score):
+                best_count = count
+                best_score = score
+                best_inliers = inliers
+
+        if best_inliers is None:
+            return None, np.nan, None
+
+        inlier_points = points[best_inliers]
+        center, radius = self.fit_sphere(inlier_points)
+        if center is None or not np.isfinite(radius):
+            return None, np.nan, None
+
+        residuals = np.abs(np.linalg.norm(inlier_points - center, axis=1) - radius)
+        inliers = residuals <= max(threshold, 0.02)
+        final_inliers = np.where(best_inliers)[0][inliers]
+        return center, radius, final_inliers
 
     def publish_center(self, center, source_header):
         point_msg = PointStamped()
