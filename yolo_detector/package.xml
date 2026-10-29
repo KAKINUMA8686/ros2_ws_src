@@ -17,6 +17,7 @@
   <depend>torch</depend>
   <depend>ultralytics</depend>
   <depend>numpy</depend>
+  <depend>fruit_msgs</depend>
 
   <test_depend>ament_copyright</test_depend>
   <test_depend>ament_flake8</test_depend>

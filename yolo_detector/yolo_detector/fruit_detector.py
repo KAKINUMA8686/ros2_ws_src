@@ -31,7 +31,6 @@ class FruitDetector(Node):
         self.declare_parameter('mask_topic', '/fruit_mask')
         self.declare_parameter('left_topic', '/zed/zed_node/left/color/rect/image')
         self.declare_parameter('right_topic', '/zed/zed_node/right/color/rect/image')
-        self.declare_parameter('result_topic', '/fruit_detector/success')
 
         model_name = self.get_parameter('model_name').value
         self.conf_threshold = self.get_parameter('conf_threshold').value
@@ -40,7 +39,6 @@ class FruitDetector(Node):
         mask_topic = self.get_parameter('mask_topic').value
         left_topic = self.get_parameter('left_topic').value
         right_topic = self.get_parameter('right_topic').value
-        result_topic = self.get_parameter('result_topic').value
 
         # Device
         self.device = 'cuda' if (use_cuda and torch.cuda.is_available()) else 'cpu'
@@ -57,16 +55,9 @@ class FruitDetector(Node):
         self.needs_processing = False
         self.processing = False
         self.image_lock = threading.Lock()
-        self.erode_num = 10
 
         # Publishers / Subscribers
         self.mask_publisher = self.create_publisher(Image, mask_topic, 1)
-        self.create_subscription(
-            Bool,
-            result_topic,
-            self.result_callback,
-            10
-        )
         self.start_thinning_subscriber = self.create_subscription(
             Bool,
             start_thinning_topic,
@@ -100,16 +91,6 @@ class FruitDetector(Node):
         self.get_logger().info(f'Loaded YOLO model: {model_path}')
 
         self.get_logger().info('FruitDetector node initialized')
-
-    def result_callback(self, msg):
-        if msg.data:
-            # success=True
-            self.erode_num = 10
-        else:
-            # success=False
-            self.erode_num += 5
-
-        self.get_logger().info(f'erode_num = {self.erode_num}')
 
     def left_image_callback(self, msg):
         self._store_image(msg, side='left')
@@ -292,13 +273,6 @@ class FruitDetector(Node):
 
         # 0/1 or probability対策 → 0-255化
         best_mask = (best_mask > 0.5).astype(np.uint8) * 255
-        # erode
-        kernel = np.ones((3, 3), np.uint8)
-        best_mask = cv2.erode(
-            best_mask,
-            kernel,
-            iterations=self.erode_num
-        )
 
         return best_mask
 

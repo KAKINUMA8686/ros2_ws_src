@@ -9,6 +9,7 @@ from std_msgs.msg import Bool
 
 import rclpy
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 
 from cv_bridge import CvBridge
 from geometry_msgs.msg import PointStamped
@@ -24,11 +25,9 @@ class FruitDepth(Node):
         self.declare_parameter('disparity_topic', '/disparity')
         self.declare_parameter('center_topic', '/fruit_center')
         self.declare_parameter('camera_frame', 'camera_link')
-        self.declare_parameter('fx', 1397.19)
-        self.declare_parameter('fy', 1397.94)
-        self.declare_parameter('cx', 1081.38)
-        self.declare_parameter('cy', 612.923)
-        self.declare_parameter('baseline', 62.9944)
+        # カメラ内部パラメータは config/zed_camera.yaml から与える（既定値なし）
+        for name in ('fx', 'fy', 'cx', 'cy', 'baseline'):
+            self.declare_parameter(name, Parameter.Type.DOUBLE)
         self.declare_parameter('min_depth', 0.05)
         self.declare_parameter('max_depth', 10.0)
         self.declare_parameter('max_radius', 0.1)
@@ -49,11 +48,17 @@ class FruitDepth(Node):
         debug_sphere_topic = self.get_parameter('debug_sphere_topic').value
 
         self.camera_frame = self.get_parameter('camera_frame').value
-        self.fx = float(self.get_parameter('fx').value)
-        self.fy = float(self.get_parameter('fy').value)
-        self.cx = float(self.get_parameter('cx').value)
-        self.cy = float(self.get_parameter('cy').value)
-        self.baseline = float(self.get_parameter('baseline').value) / 1000.0
+        try:
+            self.fx = float(self.get_parameter('fx').value)
+            self.fy = float(self.get_parameter('fy').value)
+            self.cx = float(self.get_parameter('cx').value)
+            self.cy = float(self.get_parameter('cy').value)
+            self.baseline = float(self.get_parameter('baseline').value) / 1000.0
+        except Exception as e:
+            raise RuntimeError(
+                'Camera intrinsics (fx, fy, cx, cy, baseline) are not set. '
+                'Pass config/zed_camera.yaml as a parameter file.'
+            ) from e
         self.min_depth = float(self.get_parameter('min_depth').value)
         self.max_depth = float(self.get_parameter('max_depth').value)
         self.max_radius = float(self.get_parameter('max_radius').value)

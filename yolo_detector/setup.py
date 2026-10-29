@@ -24,7 +24,9 @@ setup(
         'console_scripts': [
             'yolo_node = yolo_detector.yolo_node:main',
             'fruit_detector = yolo_detector.fruit_detector:main',
+            'bottom_detector = yolo_detector.bottom_detector:main',
             'choose_circle = yolo_detector.choose_circle:main',
+            'choose_bottom = yolo_detector.choose_bottom:main',
             'choose_yolo = yolo_detector.choose_yolo:main',
         ],
     },

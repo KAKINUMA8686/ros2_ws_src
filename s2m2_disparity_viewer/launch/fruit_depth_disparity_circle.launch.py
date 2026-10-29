@@ -1,7 +1,8 @@
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, LogInfo
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
 from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
 
 
 def generate_launch_description():
@@ -23,6 +24,9 @@ def generate_launch_description():
     conf_threshold = LaunchConfiguration('conf_threshold', default='0.25')
     publish_debug_rviz = LaunchConfiguration('publish_debug_rviz', default='false')
     show_debug_windows = LaunchConfiguration('show_debug_windows', default='false')
+    camera_config = PathJoinSubstitution(
+        [FindPackageShare('s2m2_disparity_viewer'), 'config', 'zed_camera.yaml']
+    )
 
     choose_circle_node = Node(
         package='yolo_detector',
@@ -57,7 +61,7 @@ def generate_launch_description():
         executable='fruit_depth',
         name='fruit_depth',
         output='screen',
-        parameters=[{
+        parameters=[camera_config, {
             'mask_topic': mask_topic,
             'disparity_topic': disparity_topic,
             'center_topic': center_topic,

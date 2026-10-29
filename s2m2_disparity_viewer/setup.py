@@ -1,4 +1,5 @@
 from setuptools import find_packages, setup
+from glob import glob
 
 package_name = 's2m2_disparity_viewer'
 
@@ -12,8 +13,11 @@ setup(
         ('share/' + package_name, ['package.xml']),
         ('share/' + package_name + '/launch', [
             'launch/fruit_depth_disparity_yolo.launch.py',
-            'launch/fruit_depth_disparity_circle.launch.py'
+            'launch/fruit_depth_disparity_circle.launch.py',
+            'launch/fruit_depth_direction.launch.py',
+            'launch/fruit_depth_direction_manual.launch.py',
             ]),
+        ('share/' + package_name + '/config', glob('config/*.yaml')),
     ],
     install_requires=['setuptools'],
     zip_safe=True,
@@ -28,6 +32,8 @@ setup(
             'depth_viewer = s2m2_disparity_viewer.depth_viewer:main',
             'pointcloud_viewer = s2m2_disparity_viewer.pointcloud_viewer:main',
             'fruit_depth = s2m2_disparity_viewer.fruit_depth:main',
+            'fruit_depth_direction = s2m2_disparity_viewer.fruit_depth_direction:main',
+            'env_points = s2m2_disparity_viewer.env_points:main',
         ],
     },
 )

@@ -1,0 +1,9 @@
+# ZED left rectified camera intrinsics / stereo baseline
+# fruit_depth, fruit_depth_direction から読み込む
+/**:
+  ros__parameters:
+    fx: 1397.19
+    fy: 1397.94
+    cx: 1081.38
+    cy: 612.923
+    baseline: 62.9944  # mm
