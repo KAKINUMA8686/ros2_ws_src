@@ -16,6 +16,7 @@ setup(
             'launch/fruit_depth_disparity_circle.launch.py',
             'launch/fruit_depth_direction.launch.py',
             'launch/fruit_depth_direction_manual.launch.py',
+            'launch/harvest_select.launch.py',
             ]),
         ('share/' + package_name + '/config', glob('config/*.yaml')),
     ],

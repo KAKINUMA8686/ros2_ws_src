@@ -32,6 +32,10 @@ class EnvPoints(Node):
         self.declare_parameter('mask_dilate_px', 15)
         # マスクがこれより古い視差画像に対しては使わない [s]
         self.declare_parameter('max_mask_age', 1.0)
+        # マスクが単発で来る場合（choose_bottom）用。true なら、マスク受信前は publish せず、
+        # マスク受信時に最新の視差画像で点群を出し直す。以降は max_mask_age に関係なく最新のマスクを使う
+        # （fruit_depth_direction がそのマスクと組にする視差画像と同じ stamp の点群を必ず出すため）
+        self.declare_parameter('publish_on_mask', False)
 
         mask_topic = self.get_parameter('mask_topic').value
         disparity_topic = self.get_parameter('disparity_topic').value
@@ -54,9 +58,11 @@ class EnvPoints(Node):
         self.pixel_stride = max(1, int(self.get_parameter('pixel_stride').value))
         self.mask_dilate_px = int(self.get_parameter('mask_dilate_px').value)
         self.max_mask_age = float(self.get_parameter('max_mask_age').value)
+        self.publish_on_mask = bool(self.get_parameter('publish_on_mask').value)
 
         self.bridge = CvBridge()
         self.latest_mask_msg = None
+        self.latest_disparity_msg = None
 
         self.publisher = self.create_publisher(PointCloud2, env_points_topic, 5)
         self.create_subscription(Image, mask_topic, self.mask_callback, 10)
@@ -64,13 +70,19 @@ class EnvPoints(Node):
 
         self.get_logger().info(
             f'EnvPoints initialized: mask={mask_topic}, disparity={disparity_topic}, '
-            f'output={env_points_topic}'
+            f'output={env_points_topic}, publish_on_mask={self.publish_on_mask}'
         )
 
     def mask_callback(self, msg):
         self.latest_mask_msg = msg
+        if self.publish_on_mask and self.latest_disparity_msg is not None:
+            self.process(self.latest_disparity_msg)
 
     def disparity_callback(self, msg):
+        self.latest_disparity_msg = msg
+        self.process(msg)
+
+    def process(self, msg):
         try:
             disparity = self.bridge.imgmsg_to_cv2(msg, desired_encoding='passthrough')
         except Exception as e:
@@ -83,6 +95,8 @@ class EnvPoints(Node):
             return
 
         fruit = self.fruit_mask(disparity.shape, msg)
+        if fruit is None and self.publish_on_mask:
+            return
 
         s = self.pixel_stride
         disp = disparity[::s, ::s]
@@ -106,13 +120,14 @@ class EnvPoints(Node):
     def fruit_mask(self, shape, disparity_msg):
         # 果実マスク（膨張後）を bool で返す。使えるマスクがなければ None
         if self.latest_mask_msg is None:
-            self.get_logger().warn('No fruit mask yet: publishing all points', once=True)
+            if not self.publish_on_mask:
+                self.get_logger().warn('No fruit mask yet: publishing all points', once=True)
             return None
         age = (
             rclpy.time.Time.from_msg(disparity_msg.header.stamp)
             - rclpy.time.Time.from_msg(self.latest_mask_msg.header.stamp)
         ).nanoseconds * 1e-9
-        if abs(age) > self.max_mask_age:
+        if not self.publish_on_mask and abs(age) > self.max_mask_age:
             return None
 
         try:

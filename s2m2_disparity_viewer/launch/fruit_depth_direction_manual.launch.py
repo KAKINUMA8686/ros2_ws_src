@@ -60,8 +60,23 @@ def generate_launch_description():
         }],
     )
 
+    # 果実マスク外の点（枝葉）を bottom_insert の接触回避用に出す。
+    # choose_bottom のマスクは単発なので、マスク受信時に点群を出し直す
+    env_points_node = Node(
+        package='s2m2_disparity_viewer',
+        executable='env_points',
+        name='env_points',
+        output='screen',
+        parameters=[camera_config, {
+            'mask_topic': mask_topic,
+            'disparity_topic': disparity_topic,
+            'camera_frame': camera_frame,
+            'publish_on_mask': True,
+        }],
+    )
+
     return LaunchDescription([
-        LogInfo(msg='Launching fruit direction pipeline (manual): choose_bottom + fruit_depth_direction'),
+        LogInfo(msg='Launching fruit direction pipeline (manual): choose_bottom + fruit_depth_direction + env_points'),
         DeclareLaunchArgument(
             'left_topic',
             default_value='/zed/zed_node/left/color/rect/image',
@@ -105,4 +120,5 @@ def generate_launch_description():
         choose_bottom_node,
         pose_transform,
         fruit_depth_direction_node,
+        env_points_node,
     ])

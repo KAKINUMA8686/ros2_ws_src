@@ -249,30 +249,24 @@ class FruitDetector(Node):
             self.get_logger().warn('No masks in result')
             return mask
 
-        masks_tensor = result.masks.data
-        if masks_tensor is None or len(masks_tensor) == 0:
-            self.get_logger().warn('Empty masks tensor')
+        # masks.data は推論解像度（レターボックスの余白込み）なので、そのまま引き伸ばすと
+        # 元画像とずれる。元画像座標の輪郭 masks.xy から塗りつぶして作る
+        best_mask = None
+        best_area = 0
+        for polygon in result.masks.xy:
+            if len(polygon) < 3:
+                continue
+            m = np.zeros((h, w), dtype=np.uint8)
+            cv2.fillPoly(m, [polygon.astype(np.int32)], 255)
+            # 面積（ピクセル数）が最大のマスクを選択
+            area = int(np.count_nonzero(m))
+            if area > best_area:
+                best_area = area
+                best_mask = m
+
+        if best_mask is None:
+            self.get_logger().warn('Empty masks')
             return mask
-
-        masks = masks_tensor.cpu().numpy()  # (N, H, W)
-
-        # 各マスクを画像サイズに合わせる（必要な場合のみ）
-        resized_masks = []
-        for m in masks:
-            if m.shape[:2] != (h, w):
-                m = cv2.resize(m, (w, h), interpolation=cv2.INTER_NEAREST)
-            resized_masks.append(m)
-
-        resized_masks = np.array(resized_masks)
-
-        # 面積（ピクセル和）が最大のマスクを選択
-        areas = resized_masks.reshape(resized_masks.shape[0], -1).sum(axis=1)
-        idx = int(np.argmax(areas))
-
-        best_mask = resized_masks[idx]
-
-        # 0/1 or probability対策 → 0-255化
-        best_mask = (best_mask > 0.5).astype(np.uint8) * 255
 
         return best_mask
 

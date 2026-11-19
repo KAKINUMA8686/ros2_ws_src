@@ -28,6 +28,7 @@ setup(
             'choose_circle = yolo_detector.choose_circle:main',
             'choose_bottom = yolo_detector.choose_bottom:main',
             'choose_yolo = yolo_detector.choose_yolo:main',
+            'choose_harvest = yolo_detector.choose_harvest:main',
         ],
     },
 )
