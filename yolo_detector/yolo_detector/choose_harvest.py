@@ -49,6 +49,8 @@ class ChooseHarvest(Node):
         self.declare_parameter('use_cuda', True)
         self.declare_parameter('left_topic', '/zed/zed_node/left/color/rect/image')
         self.declare_parameter('mask_topic', '/fruit_mask')
+        # 選ばなかった果実のマスクをまとめたもの. env_points が点群の other_fruit フィールドに使う
+        self.declare_parameter('other_mask_topic', '/other_fruit_mask')
         self.declare_parameter('bottom_topic', '/fruit_bottom')
         self.declare_parameter('disparity_topic', '/disparity')
         # disparity_viewer の start_thinning_topic（既定 /start_thinning_d）
@@ -67,6 +69,7 @@ class ChooseHarvest(Node):
         use_cuda = bool(self.get_parameter('use_cuda').value)
         left_topic = self.get_parameter('left_topic').value
         mask_topic = self.get_parameter('mask_topic').value
+        other_mask_topic = self.get_parameter('other_mask_topic').value
         bottom_topic = self.get_parameter('bottom_topic').value
         disparity_topic = self.get_parameter('disparity_topic').value
         trigger_topic = self.get_parameter('disparity_trigger_topic').value
@@ -105,6 +108,7 @@ class ChooseHarvest(Node):
         self.disparity_ready = False
 
         self.mask_publisher = self.create_publisher(Image, mask_topic, 1)
+        self.other_mask_publisher = self.create_publisher(Image, other_mask_topic, 1)
         self.bottom_publisher = self.create_publisher(FruitBottomArray, bottom_topic, 1)
         self.trigger_publisher = self.create_publisher(Bool, trigger_topic, 1)
         self.create_subscription(Image, left_topic, self.image_callback, 10)
@@ -334,6 +338,15 @@ class ChooseHarvest(Node):
         mask_msg = self.bridge.cv2_to_imgmsg(fruit['mask'] * 255, encoding='mono8')
         mask_msg.header = self.captured_header
 
+        # 選ばなかった果実のマスク（なければ全て 0）. 選んだ果実と重なる画素は除く
+        other = np.zeros_like(fruit['mask'])
+        for i, f in enumerate(self.fruits):
+            if i != self.selected:
+                other |= f['mask']
+        other[fruit['mask'] > 0] = 0
+        other_mask_msg = self.bridge.cv2_to_imgmsg(other * 255, encoding='mono8')
+        other_mask_msg.header = self.captured_header
+
         bottom = FruitBottom()
         bottom.u, bottom.v, bottom.keypoint_conf = bottom_uv
         bottom.visible = True
@@ -344,11 +357,13 @@ class ChooseHarvest(Node):
         bottom_msg.header = self.captured_header
         bottom_msg.bottoms = [bottom]
 
+        # env_points は /fruit_mask を受けた時点で点群を出すので, 他の果実のマスクを先に送る
+        self.other_mask_publisher.publish(other_mask_msg)
         self.mask_publisher.publish(mask_msg)
         self.bottom_publisher.publish(bottom_msg)
         self.get_logger().info(
             f'Sent fruit #{self.selected + 1}: pixels={fruit["area"]}, '
-            f'bottom=({bottom.u:.0f}, {bottom.v:.0f})'
+            f'bottom=({bottom.u:.0f}, {bottom.v:.0f}), other fruits={len(self.fruits) - 1}'
         )
         # 収穫後は姿勢が変わるので, 次の果実は取り込み直してから選ぶ
         self.reset_capture()

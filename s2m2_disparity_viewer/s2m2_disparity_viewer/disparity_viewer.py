@@ -110,11 +110,16 @@ class DisparityViewer(Node):
         # Topics
         self.declare_parameter('start_thinning_topic', '/start_thinning_d')
         self.declare_parameter('disparity_topic', '/disparity')
+        # S2M2 の遮蔽マップ (0 = 遮蔽) と信頼度マップ (0〜1)。視差と同じ header で出す
+        self.declare_parameter('occ_topic', '/disparity_occ')
+        self.declare_parameter('conf_topic', '/disparity_conf')
         self.declare_parameter('left_topic', '/zed/zed_node/left/color/rect/image')
         self.declare_parameter('right_topic', '/zed/zed_node/right/color/rect/image')
 
         start_thinning_topic = self.get_parameter('start_thinning_topic').value
         self.disparity_topic = self.get_parameter('disparity_topic').value
+        occ_topic = self.get_parameter('occ_topic').value
+        conf_topic = self.get_parameter('conf_topic').value
         left_topic = self.get_parameter('left_topic').value
         right_topic = self.get_parameter('right_topic').value
 
@@ -134,6 +139,8 @@ class DisparityViewer(Node):
             self.disparity_topic,
             1
         )
+        self.occ_publisher = self.create_publisher(Image, occ_topic, 1)
+        self.conf_publisher = self.create_publisher(Image, conf_topic, 1)
 
         self.start_thinning_subscriber = self.create_subscription(
             Bool,
@@ -434,6 +441,25 @@ class DisparityViewer(Node):
                 #     )
                 # else:
                 #     self.get_logger().warn('Raw disparity has no finite values')
+
+                # Publish occlusion / confidence first, so that env_points has them
+                # when the disparity with the same header arrives
+                try:
+                    for publisher, data in (
+                        (self.occ_publisher, pred_occ_np),
+                        (self.conf_publisher, pred_conf_np),
+                    ):
+                        quality_msg = self.bridge.cv2_to_imgmsg(
+                            data.astype(np.float32),
+                            encoding='32FC1'
+                        )
+                        if header is not None:
+                            quality_msg.header = header
+                        publisher.publish(quality_msg)
+                except Exception as publish_error:
+                    self.get_logger().error(
+                        f'Failed to publish occlusion/confidence: {publish_error}'
+                    )
 
                 # Publish disparity image
                 try:
